@@ -1,9 +1,32 @@
 // Server-side auth: verifies the Firebase ID token sent by the browser.
 // Admins are decided ONLY by the ADMIN_EMAILS env var, never by the client.
 import { NextResponse } from "next/server";
-import { getApps, initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { getStore } from "./store";
+
+// Google's public keys for Firebase ID tokens (cached by jose between requests)
+const JWKS = createRemoteJWKSet(
+  new URL("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com")
+);
+
+type Decoded = { uid: string; email?: string; email_verified?: boolean };
+
+// Firebase ID token check, per Firebase docs: RS256, issuer + audience = project id, non-empty sub.
+async function verifyIdToken(token: string): Promise<Decoded> {
+  const projectId = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
+  if (!projectId) throw new Error("NEXT_PUBLIC_FIREBASE_PROJECT_ID is not set");
+  const { payload } = await jwtVerify(token, JWKS, {
+    algorithms: ["RS256"],
+    issuer: `https://securetoken.google.com/${projectId}`,
+    audience: projectId,
+  });
+  if (!payload.sub) throw new Error("token has no subject");
+  return {
+    uid: payload.sub,
+    email: payload.email as string | undefined,
+    email_verified: payload.email_verified as boolean | undefined,
+  };
+}
 
 export type User = { uid: string; alias: string; isAdmin: boolean };
 
@@ -13,19 +36,14 @@ export class HttpError extends Error {
   }
 }
 
-function adminApp() {
-  // Verifying ID tokens only needs the project id; no service-account key required.
-  return getApps()[0] ?? initializeApp({ projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID });
-}
-
 export async function requireUser(req: Request): Promise<User> {
   const h = req.headers.get("authorization") ?? "";
   const token = h.startsWith("Bearer ") ? h.slice(7) : "";
   if (!token) throw new HttpError(401, "Please sign in.");
 
-  let decoded;
+  let decoded: Decoded;
   try {
-    decoded = await getAuth(adminApp()).verifyIdToken(token);
+    decoded = await verifyIdToken(token);
   } catch {
     throw new HttpError(401, "Session expired. Sign in again.");
   }
