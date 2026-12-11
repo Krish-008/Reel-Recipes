@@ -5,6 +5,7 @@
 import { promises as fs } from "fs";
 import path from "path";
 import { Redis } from "@upstash/redis";
+import { createClient } from "redis";
 import { randomAlias } from "./alias";
 import type { Saved } from "./types";
 
@@ -125,12 +126,62 @@ function redisStore(url: string, token: string): Store {
   };
 }
 
+// ---------- Redis over TCP (REDIS_URL, e.g. Vercel's "Redis" integration) ----------
+async function connectTcp(url: string) {
+  const c = createClient({ url });
+  c.on("error", (e) => console.error("redis", e));
+  await c.connect();
+  return c;
+}
+// one connection reused across requests in the same serverless instance
+let tcpConn: ReturnType<typeof connectTcp> | null = null;
+const tcpClient = (url: string) => (tcpConn ??= connectTcp(url));
+
+function tcpRedisStore(url: string): Store {
+  const KEY = "reel-recipes";
+  const ALIASES = "reel-recipes:aliases";
+  const NAMES = "reel-recipes:alias-names";
+  const all = async () => {
+    const raw = await (await tcpClient(url)).hGetAll(KEY);
+    return Object.values(raw).map((v) => JSON.parse(v) as Saved);
+  };
+  return {
+    async list() {
+      return (await all()).sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    },
+    async save(item) {
+      const c = await tcpClient(url);
+      const dupes = (await all())
+        .filter((s) => s.url === item.url && s.ownerId === item.ownerId)
+        .map((s) => s.id);
+      if (dupes.length) await c.hDel(KEY, dupes);
+      await c.hSet(KEY, item.id, JSON.stringify(item));
+    },
+    async remove(id) {
+      await (await tcpClient(url)).hDel(KEY, id);
+    },
+    async getAlias(uid) {
+      const c = await tcpClient(url);
+      const existing = await c.hGet(ALIASES, uid);
+      if (existing) return existing;
+      for (;;) {
+        const alias = randomAlias();
+        if (await c.sAdd(NAMES, alias)) {
+          await c.hSet(ALIASES, uid, alias);
+          return alias;
+        }
+      }
+    },
+  };
+}
+
 export function getStore(): Store {
   const url = process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN;
   if (url && token) return redisStore(url, token);
+  if (process.env.REDIS_URL) return tcpRedisStore(process.env.REDIS_URL);
   if (process.env.VERCEL) {
-    throw new Error("No cloud storage configured. Add Upstash Redis to this Vercel project.");
+    throw new Error("No cloud storage configured. Connect a Redis database (Upstash or Redis) to this Vercel project and redeploy.");
   }
   return fileStore;
 }
